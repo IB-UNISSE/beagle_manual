@@ -14,7 +14,7 @@ set -euo pipefail
 #
 # En Slurm usa automáticamente:
 #
-#   /tmp/$USER/$SLURM_JOB_ID
+#   /tmp/$USER/$SLURM_JOB_ID (directorio único por ejecución)
 #
 # para evitar trabajar sobre almacenamiento compartido.
 # ============================================================
@@ -28,7 +28,14 @@ R_REPO="https://cloud.r-project.org"
 
 # Si estamos dentro de Slurm, toma automáticamente
 # SLURM_CPUS_PER_TASK. Fuera de Slurm utiliza 4.
-R_NCPUS="${SLURM_CPUS_PER_TASK:-${R_NCPUS:-4}}"
+# R_NCPUS explícito tiene prioridad (p. ej. R_NCPUS=1).
+R_NCPUS="${R_NCPUS:-${SLURM_CPUS_PER_TASK:-4}}"
+R_SITE_LIB="/usr/local/lib/R/site-library"
+
+if [[ ! "$R_NCPUS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: R_NCPUS debe ser un entero positivo." >&2
+    exit 1
+fi
 
 IMAGE=""
 
@@ -157,7 +164,7 @@ FUNCIONAMIENTO
 
   2. Si se ejecuta mediante Slurm utiliza:
 
-       /tmp/$USER/$SLURM_JOB_ID
+       /tmp/$USER/$SLURM_JOB_ID (directorio único por ejecución)
 
      como almacenamiento temporal local.
 
@@ -379,33 +386,21 @@ TIMESTAMP="$(date +"%Y%m%d_%H%M%S")"
 # Directorio temporal
 # ============================================================
 
+# Un directorio único por ejecución evita colisiones dentro del mismo job.
 if [[ -n "${SLURM_JOB_ID:-}" ]]; then
-
-    # --------------------------------------------------------
-    # Slurm / BEAGLE
-    # --------------------------------------------------------
-
-    WORKDIR="/tmp/${USER}/${SLURM_JOB_ID}"
-
+    WORKROOT="/tmp/${USER}/${SLURM_JOB_ID}"
 else
-
-    # --------------------------------------------------------
-    # Ejecución normal, por ejemplo Maginot
-    # --------------------------------------------------------
-
-    WORKDIR="/tmp/${USER}/apptainer-${BASENAME}-$$"
-
+    WORKROOT="/tmp/${USER}"
 fi
-
-
+mkdir -p "$WORKROOT"
+WORKDIR="$(mktemp -d "${WORKROOT}/apptainer-${BASENAME}-XXXXXX")"
 SANDBOX="${WORKDIR}/${BASENAME}-sandbox"
-
 NEW_IMAGE="${WORKDIR}/${BASENAME}-new.sif"
-
-BACKUP="${IMAGE_DIR}/${BASENAME}_${TIMESTAMP}.sif"
-
-
-mkdir -p "$WORKDIR"
+BACKUP="${IMAGE_DIR}/${BASENAME}_${TIMESTAMP}_$$.sif"
+DEST_TMP=""
+REPLACED=0
+RUNTIME_DIR="${WORKDIR}/runtime"
+mkdir -p "$RUNTIME_DIR"
 
 
 # ============================================================
@@ -437,6 +432,10 @@ cleanup() {
 
     fi
 
+    if [[ -n "$DEST_TMP" && -f "$DEST_TMP" ]]; then
+        rm -f -- "$DEST_TMP" || true
+    fi
+
     if [[ $EXIT_CODE -ne 0 ]]; then
 
         echo
@@ -444,7 +443,11 @@ cleanup() {
         echo " ERROR: actualización abortada"
         echo "============================================================"
         echo
-        echo "La imagen original NO fue reemplazada:"
+        if [[ $REPLACED -eq 0 ]]; then
+            echo "La imagen original NO fue reemplazada:"
+        else
+            echo "La imagen fue reemplazada; respaldo disponible: $BACKUP"
+        fi
         echo
         echo "  $IMAGE"
         echo
@@ -454,6 +457,73 @@ cleanup() {
 }
 
 trap cleanup EXIT
+
+
+# ============================================================
+# Ejecución aislada: no utilizar HOME ni bibliotecas R del host.
+# ============================================================
+
+container_exec() (
+    cd /
+    unset APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH
+    unset APPTAINER_MOUNT SINGULARITY_MOUNT
+    apptainer exec --cleanenv --contain --no-mount hostfs,bind-paths \
+        --workdir "$RUNTIME_DIR" --pwd / "$@"
+)
+
+sandbox_exec() {
+    container_exec --fakeroot --writable "$SANDBOX" "$@"
+}
+
+r_exec() {
+    # Los argumentos previos al nombre de imagen son opciones de Apptainer.
+    local target="$1"; shift
+    local flags=()
+    if [[ "$target" == "$SANDBOX" && "${1:-}" == "--install" ]]; then
+        flags=(--fakeroot --writable)
+        shift
+    fi
+    container_exec "${flags[@]}" "$target" env \
+        R_LIBS="" R_LIBS_USER=NULL \
+        R_LIBS_SITE="$R_SITE_LIB:/usr/lib/R/site-library" \
+        TMPDIR=/tmp TMP=/tmp TEMP=/tmp \
+        Rscript --vanilla "$@"
+}
+
+R_SETUP='
+    lib <- "/usr/local/lib/R/site-library"
+    .libPaths(c(lib, "/usr/lib/R/site-library", .Library), include.site = FALSE)
+    check_pkg <- function(pkg) {
+        loadNamespace(pkg)
+        path <- normalizePath(getNamespaceInfo(asNamespace(pkg), "path"), mustWork = TRUE)
+        allowed <- normalizePath(.libPaths(), mustWork = TRUE)
+        if (!dirname(path) %in% allowed) stop("Biblioteca inesperada: ", path)
+        cat(pkg, as.character(packageVersion(pkg)), "->", path, "\n")
+    }
+    install_checked <- function(expr) {
+        failed <- character()
+        withCallingHandlers(expr, warning = function(w) {
+            msg <- conditionMessage(w)
+            if (grepl("non-zero exit status|installation of .* failed|not available", msg, ignore.case = TRUE)) {
+                failed <<- c(failed, msg)
+            }
+        })
+        if (length(failed)) stop(paste(failed, collapse = "\n"))
+    }
+'
+
+verify_image() {
+    local target="$1"
+    r_exec "$target" -e "$R_SETUP"'
+        cat(R.version.string, "\n")
+        print(.libPaths())
+        for (pkg in commandArgs(trailingOnly = TRUE)) check_pkg(pkg)
+    ' "${R_PACKAGES[@]}" "${BIOC_PACKAGES[@]}"
+    local pkg
+    for pkg in "${APT_PACKAGES[@]}"; do
+        container_exec "$target" dpkg-query -W -f='${Status}\n' "$pkg" | grep -Fx 'install ok installed'
+    done
+}
 
 
 # ============================================================
@@ -547,11 +617,7 @@ echo "============================================================"
 echo
 
 
-apptainer exec \
-    --fakeroot \
-    --pwd / \
-    "$IMAGE" \
-    id
+container_exec --fakeroot "$IMAGE" id
 
 
 echo
@@ -599,11 +665,7 @@ if [[ ${#APT_PACKAGES[@]} -gt 0 ]]; then
     echo
 
 
-    apptainer exec \
-        --fakeroot \
-        --writable \
-        --pwd / \
-        "$SANDBOX" \
+    sandbox_exec \
         env DEBIAN_FRONTEND=noninteractive \
         apt-get update
 
@@ -611,11 +673,7 @@ if [[ ${#APT_PACKAGES[@]} -gt 0 ]]; then
     echo
 
 
-    apptainer exec \
-        --fakeroot \
-        --writable \
-        --pwd / \
-        "$SANDBOX" \
+    sandbox_exec \
         env DEBIAN_FRONTEND=noninteractive \
         apt-get install \
         -y \
@@ -628,275 +686,99 @@ if [[ ${#APT_PACKAGES[@]} -gt 0 ]]; then
     echo
 
 
-    apptainer exec \
-        --fakeroot \
-        --writable \
-        --pwd / \
-        "$SANDBOX" \
+    sandbox_exec \
         apt-get clean
 
 
-    apptainer exec \
-        --fakeroot \
-        --writable \
-        --pwd / \
-        "$SANDBOX" \
+    sandbox_exec \
         bash -c 'rm -rf /var/lib/apt/lists/*'
 
 fi
 
 
 # ============================================================
+# Preparar biblioteca R dentro del sandbox
+# ============================================================
+
+if [[ ${#R_PACKAGES[@]} -gt 0 || ${#BIOC_PACKAGES[@]} -gt 0 ]]; then
+    echo "Preparando biblioteca interna: $R_SITE_LIB"
+    # Sólo se limpian locks heredados dentro de esta copia temporal aislada.
+    sandbox_exec bash -c '
+        set -e
+        lib="$1"
+        mkdir -p "$lib"
+        if [[ "$(readlink -f "$lib")" != "$lib" ]]; then
+            echo "ERROR: ruta de biblioteca inesperada: $lib" >&2
+            exit 1
+        fi
+        test -w "$lib"
+        find "$lib" -mindepth 1 -maxdepth 1 -type d -name "00LOCK*" -print -exec rm -rf -- {} +
+    ' bash "$R_SITE_LIB"
+fi
+
+# ============================================================
 # Paquetes CRAN
 # ============================================================
 
 if [[ ${#R_PACKAGES[@]} -gt 0 ]]; then
-
-    echo
     echo "============================================================"
     echo "4. Instalando paquetes CRAN"
     echo "============================================================"
-
-
     for PACKAGE in "${R_PACKAGES[@]}"; do
-
-
-        if [[ ! "$PACKAGE" =~ ^[A-Za-z0-9._]+$ ]]; then
-
-            echo
-            echo "ERROR: nombre de paquete R no válido:"
-            echo
-            echo "  $PACKAGE"
-            echo
-
-            exit 1
-
-        fi
-
-
-        echo
-        echo "------------------------------------------------------------"
+        [[ "$PACKAGE" =~ ^[A-Za-z][A-Za-z0-9.]*$ ]] || { echo "ERROR: paquete R no válido: $PACKAGE" >&2; exit 1; }
         echo "CRAN :: $PACKAGE"
-        echo "------------------------------------------------------------"
-        echo
-
-
-        apptainer exec \
-            --fakeroot \
-            --writable \
-            --pwd / \
-            "$SANDBOX" \
-            Rscript -e "
-                options(
-                    repos = c(
-                        CRAN = '$R_REPO'
-                    ),
-                    Ncpus = $R_NCPUS
-                )
-
-                install.packages(
-                    '$PACKAGE',
-                    Ncpus = $R_NCPUS
-                )
-            "
-
+        r_exec "$SANDBOX" --install -e "$R_SETUP"'
+            args <- commandArgs(trailingOnly = TRUE)
+            pkg <- args[1]; repo <- args[2]; n <- as.integer(args[3])
+            options(repos = c(CRAN = repo), Ncpus = n)
+            cat("Biblioteca de instalación:", lib, "\n")
+            print(.libPaths())
+            install_checked(install.packages(pkg, lib = lib, Ncpus = n))
+            check_pkg(pkg)
+            if (!dir.exists(file.path(lib, pkg))) stop("Paquete no instalado en la biblioteca destino: ", pkg)
+        ' "$PACKAGE" "$R_REPO" "$R_NCPUS"
     done
-
 fi
-
 
 # ============================================================
 # Bioconductor
 # ============================================================
 
 if [[ ${#BIOC_PACKAGES[@]} -gt 0 ]]; then
-
-    echo
     echo "============================================================"
     echo "5. Instalando paquetes Bioconductor"
     echo "============================================================"
-    echo
-
-
     echo "Comprobando BiocManager..."
-    echo
-
-
-    apptainer exec \
-        --fakeroot \
-        --writable \
-        --pwd / \
-        "$SANDBOX" \
-        Rscript -e "
-            options(
-                repos = c(
-                    CRAN = '$R_REPO'
-                ),
-                Ncpus = $R_NCPUS
-            )
-
-            if (!requireNamespace(
-                    'BiocManager',
-                    quietly = TRUE
-                )) {
-
-                install.packages(
-                    'BiocManager',
-                    Ncpus = $R_NCPUS
-                )
-
-            }
-        "
-
-
+    r_exec "$SANDBOX" --install -e "$R_SETUP"'
+        args <- commandArgs(trailingOnly = TRUE)
+        n <- as.integer(args[2])
+        options(repos = c(CRAN = args[1]), Ncpus = n)
+        if (!requireNamespace("BiocManager", quietly = TRUE)) {
+            install_checked(install.packages("BiocManager", lib = lib, Ncpus = n))
+        }
+        check_pkg("BiocManager")
+    ' "$R_REPO" "$R_NCPUS"
     for PACKAGE in "${BIOC_PACKAGES[@]}"; do
-
-
-        if [[ ! "$PACKAGE" =~ ^[A-Za-z0-9._]+$ ]]; then
-
-            echo
-            echo "ERROR: nombre de paquete Bioconductor no válido:"
-            echo
-            echo "  $PACKAGE"
-            echo
-
-            exit 1
-
-        fi
-
-
-        echo
-        echo "------------------------------------------------------------"
+        [[ "$PACKAGE" =~ ^[A-Za-z][A-Za-z0-9.]*$ ]] || { echo "ERROR: paquete Bioconductor no válido: $PACKAGE" >&2; exit 1; }
         echo "Bioconductor :: $PACKAGE"
-        echo "------------------------------------------------------------"
-        echo
-
-
-        apptainer exec \
-            --fakeroot \
-            --writable \
-            --pwd / \
-            "$SANDBOX" \
-            Rscript -e "
-                options(
-                    Ncpus = $R_NCPUS
-                )
-
-                BiocManager::install(
-                    '$PACKAGE',
-                    ask = FALSE,
-                    update = FALSE,
-                    Ncpus = $R_NCPUS
-                )
-            "
-
+        r_exec "$SANDBOX" --install -e "$R_SETUP"'
+            args <- commandArgs(trailingOnly = TRUE)
+            pkg <- args[1]; n <- as.integer(args[3])
+            options(repos = c(CRAN = args[2]), Ncpus = n)
+            install_checked(BiocManager::install(pkg, lib = lib, ask = FALSE, update = FALSE, Ncpus = n))
+            check_pkg(pkg)
+        ' "$PACKAGE" "$R_REPO" "$R_NCPUS"
     done
-
 fi
 
-
 # ============================================================
-# Verificar R
+# Verificar R y paquetes en sandbox sin fakeroot
 # ============================================================
 
-echo
 echo "============================================================"
-echo "6. Verificando R"
+echo "6. Verificando sandbox"
 echo "============================================================"
-echo
-
-
-apptainer exec \
-    --pwd / \
-    "$SANDBOX" \
-    Rscript -e '
-        cat(R.version.string, "\n")
-        print(.libPaths())
-    '
-
-
-# ============================================================
-# Verificar CRAN
-# ============================================================
-
-if [[ ${#R_PACKAGES[@]} -gt 0 ]]; then
-
-    echo
-    echo "Paquetes CRAN:"
-    echo
-
-
-    for PACKAGE in "${R_PACKAGES[@]}"; do
-
-        apptainer exec \
-            --pwd / \
-            "$SANDBOX" \
-            Rscript -e "
-                if (!requireNamespace(
-                        '$PACKAGE',
-                        quietly = TRUE
-                    )) {
-
-                    stop(
-                        'El paquete $PACKAGE no quedó instalado'
-                    )
-
-                }
-
-                cat(
-                    '$PACKAGE',
-                    as.character(
-                        packageVersion('$PACKAGE')
-                    ),
-                    '\n'
-                )
-            "
-
-    done
-
-fi
-
-
-# ============================================================
-# Verificar Bioconductor
-# ============================================================
-
-if [[ ${#BIOC_PACKAGES[@]} -gt 0 ]]; then
-
-    echo
-    echo "Paquetes Bioconductor:"
-    echo
-
-
-    for PACKAGE in "${BIOC_PACKAGES[@]}"; do
-
-        apptainer exec \
-            --pwd / \
-            "$SANDBOX" \
-            Rscript -e "
-                if (!requireNamespace(
-                        '$PACKAGE',
-                        quietly = TRUE
-                    )) {
-
-                    stop(
-                        'El paquete $PACKAGE no quedó instalado'
-                    )
-
-                }
-
-                cat(
-                    '$PACKAGE',
-                    as.character(
-                        packageVersion('$PACKAGE')
-                    ),
-                    '\n'
-                )
-            "
-
-    done
-
-fi
+verify_image "$SANDBOX"
 
 
 # ============================================================
@@ -937,12 +819,7 @@ echo "============================================================"
 echo
 
 
-apptainer exec \
-    --pwd / \
-    "$NEW_IMAGE" \
-    Rscript -e '
-        cat(R.version.string, "\n")
-    '
+verify_image "$NEW_IMAGE"
 
 
 # ============================================================
@@ -984,23 +861,17 @@ echo
 # Copiar primero con nombre temporal en el filesystem destino.
 #
 # Esto evita dejar una imagen incompleta si una copia falla.
-DEST_TMP="${IMAGE}.new-${TIMESTAMP}"
-
-
+DEST_TMP="$(mktemp "${IMAGE_DIR}/.${BASENAME}.new-XXXXXX.sif")"
 cp "$NEW_IMAGE" "$DEST_TMP"
+chmod --reference="$IMAGE" "$DEST_TMP"
 
-
-# Verificar también la copia final antes del reemplazo.
-apptainer exec \
-    --pwd / \
-    "$DEST_TMP" \
-    Rscript -e '
-        cat("Verificación final:", R.version.string, "\n")
-    '
-
+# Verificar la copia final antes del reemplazo.
+verify_image "$DEST_TMP"
 
 # mv dentro del mismo filesystem es atómico.
-mv -f "$DEST_TMP" "$IMAGE"
+mv -f -- "$DEST_TMP" "$IMAGE"
+REPLACED=1
+DEST_TMP=""
 
 
 # ============================================================
@@ -1023,19 +894,6 @@ echo
 echo "  $BACKUP"
 echo
 
-echo "R:"
-echo
-
-
-apptainer exec \
-    --pwd / \
-    "$IMAGE" \
-    Rscript -e '
-        cat(R.version.string, "\n")
-    '
-
-
-echo
 echo "La imagen fue actualizada correctamente."
 echo
 
@@ -1043,9 +901,5 @@ echo
 # ============================================================
 # Final correcto
 # ============================================================
-
-trap - EXIT
-
-rm -rf "$WORKDIR"
 
 exit 0
