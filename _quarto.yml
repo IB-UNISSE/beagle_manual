@@ -33,12 +33,13 @@ book:
     # - chapters/micromamba.qmd
 
     - chapters/apptainer.qmd
+    - chapters/apptainer_r.qmd
     - chapters/slurm.qmd
     - chapters/bots.qmd
     - chapters/ejercicios.qmd
 
     # Capítulo puente que aparece en el menú y redirige al dashboard
-    - chapters/metricas.qmd
+    # - chapters/metricas.qmd
 
     - contacto.qmd
 

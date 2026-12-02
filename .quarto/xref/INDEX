@@ -73,5 +73,8 @@
   },
   "chapters/metricas.qmd": {
     "metricas.html": "a0920ffb"
+  },
+  "chapters/apptainer_r.qmd": {
+    "apptainer_r.html": "b5f07875"
   }
 }
