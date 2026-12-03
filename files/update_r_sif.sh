@@ -467,7 +467,7 @@ container_exec() (
     cd /
     unset APPTAINER_BIND APPTAINER_BINDPATH SINGULARITY_BIND SINGULARITY_BINDPATH
     unset APPTAINER_MOUNT SINGULARITY_MOUNT
-    apptainer exec --cleanenv --contain --no-mount hostfs,bind-paths \
+    apptainer exec --cleanenv --contain --no-mount hostfs \
         --workdir "$RUNTIME_DIR" --pwd / "$@"
 )
 
